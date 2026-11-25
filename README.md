@@ -11,5 +11,5 @@ cd Indoor/builder   # 或 Outdoor/builder
 
 ## 分工
 - A：joeliTW1015
-- B：cornsoup11106
-- C：allenliu0517
+- B：（待填 GitHub 帳號）
+- C：（待填 GitHub 帳號）
