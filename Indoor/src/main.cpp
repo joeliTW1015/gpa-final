@@ -1,67 +1,127 @@
-#include <glad/glad.h>
+﻿// =====================================================================
+// GPA 2026 Fall - Final Project：Indoor architecture rendering
+// 從課程 template（final_indoor_student/src/main.cpp）改寫
+// AI 使用聲明：本程式使用 Claude Code（Anthropic，模型 Claude Opus 5.5）協助撰寫，
+//              所有 AI 生成的程式碼皆經組員逐行審閱與理解，並實際編譯、執行與測試
+//
+// 檔案分工：
+//   main.cpp     ：視窗、相機（滑鼠 / 鍵盤）、ImGui 面板、render loop
+//   Scene.*      ：Assimp 讀模型與材質、產生發光球與面光源矩形
+//   Renderer.*   ：G-buffer、SSAO、光照、SSR、Bloom、NPR、FXAA 各個 pass
+//   Shader.*     ：讀檔、編譯、link shader
+// =====================================================================
+#include <glad/glad.h>   // 【模板】一定要在 GLFW 之前 include
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
-#include <stdio.h>
-#include <iostream>
-#define GL_SILENCE_DEPRECATION
 #include <GLFW/glfw3.h>
 
-ImVec4 clear_color = ImVec4(0.45f, 0.55f, 0.60f, 1.00f);
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 
-void on_display()
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#include "Renderer.h"
+
+// =====================================================================
+// 相機：狀態是 eye 與 look-at center（規格要能讓使用者設定這兩個值）
+// =====================================================================
+// 規格的初始 view：eye (4, 1, -1.5)、center (3, 1, -1.5)、up (0, 1, 0)
+glm::vec3 eye(4.0f, 1.0f, -1.5f);
+glm::vec3 center(3.0f, 1.0f, -1.5f);
+const glm::vec3 up(0.0f, 1.0f, 0.0f);
+bool dragging = false;          // 左鍵拖曳中 → 旋轉視角
+double lastX = 0.0, lastY = 0.0;
+
+// 按住 W/A/S/D 沿視線前後左右平移、Z/X 上下；eye 與 center 一起移動，視線方向不變
+void processInput(GLFWwindow* window, float dt)
 {
-	glClearColor(clear_color.x * clear_color.w, clear_color.y * clear_color.w, clear_color.z * clear_color.w, clear_color.w);
-	glClear(GL_COLOR_BUFFER_BIT);
+	if (ImGui::GetIO().WantCaptureKeyboard) return;   // 正在 ImGui 裡輸入數字時不移動
+	glm::vec3 front = glm::normalize(center - eye);
+	glm::vec3 right = glm::normalize(glm::cross(front, up));
+	glm::vec3 move(0.0f);
+	if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) move += front;
+	if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) move -= front;
+	if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) move += right;
+	if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) move -= right;
+	if (glfwGetKey(window, GLFW_KEY_Z) == GLFW_PRESS) move += up;
+	if (glfwGetKey(window, GLFW_KEY_X) == GLFW_PRESS) move -= up;
+	glm::vec3 delta = move * 1.5f * dt;   // 每秒 1.5 公尺（房間只有幾公尺大），和 FPS 無關
+	eye += delta;
+	center += delta;
 }
 
+void mouse_button_callback(GLFWwindow* window, int button, int action, int mods)
+{
+	if (button != GLFW_MOUSE_BUTTON_LEFT) return;
+	if (action == GLFW_RELEASE) { dragging = false; return; }
+	if (ImGui::GetIO().WantCaptureMouse) return;   // 點在 ImGui 視窗上 → 交給 ImGui
+	dragging = true;
+	glfwGetCursorPos(window, &lastX, &lastY);
+}
+
+// 拖曳時繞 eye 旋轉視線：水平位移 → 繞 up 轉（yaw）、垂直位移 → 繞 right 轉（pitch）
+void cursor_pos_callback(GLFWwindow* window, double x, double y)
+{
+	if (!dragging) return;
+	float dx = (float)(x - lastX) * 0.005f, dy = (float)(y - lastY) * 0.005f;
+	lastX = x; lastY = y;
+	glm::vec3 dir = center - eye;
+	glm::vec3 right = glm::normalize(glm::cross(dir, up));
+	glm::mat4 R = glm::rotate(glm::mat4(1.0f), -dx, up) * glm::rotate(glm::mat4(1.0f), -dy, right);
+	glm::vec3 newDir = glm::vec3(R * glm::vec4(dir, 0.0f));
+	// 不讓視線轉到正上方或正下方（和 up 平行時 lookAt 會壞掉）
+	if (std::fabs(glm::dot(glm::normalize(newDir), up)) < 0.99f)
+		center = eye + newDir;
+}
+
+// =====================================================================
+// ImGui 面板：每個技術一個開關、光源可即時移動、G-buffer 顯示、相機 eye / center
+// =====================================================================
 void on_gui()
 {
-	// Reference: https://raw.githubusercontent.com/ocornut/imgui/refs/heads/master/examples/example_glfw_opengl3/main.cpp
-	// Our state
-	static bool show_demo_window = true;
-	static bool show_another_window = false;
+	ImGuiIO& io = ImGui::GetIO();
+	ImGui::Begin("Indoor", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+	ImGui::Text("%.3f ms/frame (%.1f FPS)", 1000.0f / io.Framerate, io.Framerate);
 
-	ImGuiIO& io = ImGui::GetIO(); (void)io;
-
-	// 1. Show the big demo window (Most of the sample code is in ImGui::ShowDemoWindow()! You can browse its code to learn more about Dear ImGui!).
-	if (show_demo_window)
-		ImGui::ShowDemoWindow(&show_demo_window);
-
-	// 2. Show a simple window that we create ourselves. We use a Begin/End pair to create a named window.
+	if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		static float f = 0.0f;
-		static int counter = 0;
-
-		ImGui::Begin("Hello, world!");                          // Create a window called "Hello, world!" and append into it.
-
-		ImGui::Text("This is some useful text.");               // Display some text (you can use a format strings too)
-		ImGui::Checkbox("Demo Window", &show_demo_window);      // Edit bools storing our window open/close state
-		ImGui::Checkbox("Another Window", &show_another_window);
-
-		ImGui::SliderFloat("float", &f, 0.0f, 1.0f);            // Edit 1 float using a slider from 0.0f to 1.0f
-		ImGui::ColorEdit3("clear color", (float*)&clear_color); // Edit 3 floats representing a color
-
-		if (ImGui::Button("Button"))                            // Buttons return true when clicked (most widgets return true when edited/activated)
-			counter++;
-		ImGui::SameLine();
-		ImGui::Text("counter = %d", counter);
-
-		ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 1000.0f / io.Framerate, io.Framerate);
-		ImGui::End();
+		ImGui::DragFloat3("eye", &eye.x, 0.01f);
+		ImGui::DragFloat3("center", &center.x, 0.01f);
+		if (ImGui::Button("Reset view")) { eye = glm::vec3(4.0f, 1.0f, -1.5f); center = glm::vec3(3.0f, 1.0f, -1.5f); }
+		ImGui::TextDisabled("drag: rotate  W/A/S/D/Z/X: move");
 	}
 
-	// 3. Show another simple window.
-	if (show_another_window)
+	if (ImGui::CollapsingHeader("Deferred G-buffer", ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		ImGui::Begin("Another Window", &show_another_window);   // Pass a pointer to our bool variable (the window will have a closing button that will clear the bool when clicked)
-		ImGui::Text("Hello from another window!");
-		if (ImGui::Button("Close Me"))
-			show_another_window = false;
-		ImGui::End();
+		const char* views[] = { "Final", "World position", "World normal", "Ambient", "Diffuse", "Specular" };
+		ImGui::Combo("Show", &settings.gbufferView, views, IM_ARRAYSIZE(views));
 	}
+
+	if (ImGui::CollapsingHeader("Effects", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		ImGui::Checkbox("Normal mapping", &settings.normalMap);
+		ImGui::Checkbox("SSAO", &settings.ssao);
+		ImGui::Checkbox("Bloom", &settings.bloom);
+		ImGui::Checkbox("SSR (floor)", &settings.ssr);
+		ImGui::Checkbox("NPR (cel + Sobel)", &settings.npr);
+		ImGui::Checkbox("FXAA", &settings.fxaa);
+	}
+
+	if (ImGui::CollapsingHeader("Lights", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		ImGui::DragFloat3("Blinn-Phong light", &settings.lightPos.x, 0.01f);
+		ImGui::DragFloat3("Point light", &settings.pointLightPos.x, 0.01f);
+		ImGui::Checkbox("Area light", &settings.areaLight);
+		ImGui::DragFloat3("Area position", &settings.areaPos.x, 0.01f);
+		ImGui::DragFloat3("Area rotation", &settings.areaRotDeg.x, 0.5f);
+	}
+	ImGui::End();
 }
 
+// 【模板】
 static void glfw_error_callback(int error, const char* description)
 {
 	fprintf(stderr, "GLFW Error %d: %s\n", error, description);
@@ -73,83 +133,87 @@ int main(int, char**)
 	if (!glfwInit())
 		return 1;
 
-	const char* glsl_version = "#version 410";
+	// 【改】OpenGL 4.1 → 4.6 core（layout(binding)、glTexStorage2D 需要 4.2 以上；template 的 GLAD 已是 4.6）
+	const char* glsl_version = "#version 460";
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 	glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 
-
-	// Create window with graphics context
 	float main_scale = ImGui_ImplGlfw_GetContentScaleForMonitor(glfwGetPrimaryMonitor());
-	GLFWwindow* window = glfwCreateWindow((int)(1280 * main_scale), (int)(800 * main_scale), "CG Template (with Imgui)", nullptr, nullptr);
+	GLFWwindow* window = glfwCreateWindow((int)(1280 * main_scale), (int)(800 * main_scale), "GPA Final - Indoor", nullptr, nullptr);
 	if (window == nullptr)
 		return 1;
 	glfwMakeContextCurrent(window);
-	if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
-		std::cerr << "Failed to initialize GLAD\n";
+	if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress))
+	{
+		fprintf(stderr, "Failed to initialize GLAD\n");
 		return -1;
 	}
 	glfwSwapInterval(1); // Enable vsync
 
-	// Setup Dear ImGui context
+	// 【新增】滑鼠 callback 要在 ImGui_ImplGlfw_InitForOpenGL 之前註冊，ImGui 才會把事件轉傳過來
+	glfwSetMouseButtonCallback(window, mouse_button_callback);
+	glfwSetCursorPosCallback(window, cursor_pos_callback);
+
+	// 【模板】Dear ImGui；【改】拿掉 NavEnableKeyboard，否則點過 ImGui 後 W/A/S/D 會被佔住
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
-	ImGuiIO& io = ImGui::GetIO(); (void)io;
-	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;     // Enable Keyboard Controls
-	io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;      // Enable Gamepad Controls
-
-	// Setup Dear ImGui style
 	ImGui::StyleColorsDark();
-	//ImGui::StyleColorsLight();
-
-	// Setup scaling
 	ImGuiStyle& style = ImGui::GetStyle();
-	style.ScaleAllSizes(main_scale);        // Bake a fixed style scale. (until we have a solution for dynamic style scaling, changing this requires resetting Style + calling this again)
-	style.FontScaleDpi = main_scale;        // Set initial font scale. (using io.ConfigDpiScaleFonts=true makes this unnecessary. We leave both here for documentation purpose)
-
-	// Setup Platform/Renderer backends
+	style.ScaleAllSizes(main_scale);
+	style.FontScaleDpi = main_scale;
 	ImGui_ImplGlfw_InitForOpenGL(window, true);
 	ImGui_ImplOpenGL3_Init(glsl_version);
 
-	// Main loop
-	while (!glfwWindowShouldClose(window))
+	// 【新增】載入 shader 與場景（FBO 在 loop 第一幀依視窗大小建立）
+	rendererInit();
 
+	double last = glfwGetTime();
+	int fbW = 0, fbH = 0;   // 目前 FBO 的大小
+	while (!glfwWindowShouldClose(window))
 	{
-		// Poll and handle events (inputs, window resize, etc.)
-		// You can read the io.WantCaptureMouse, io.WantCaptureKeyboard flags to tell if dear imgui wants to use your inputs.
-		// - When io.WantCaptureMouse is true, do not dispatch mouse input data to your main application, or clear/overwrite your copy of the mouse data.
-		// - When io.WantCaptureKeyboard is true, do not dispatch keyboard input data to your main application, or clear/overwrite your copy of the keyboard data.
-		// Generally you may always pass all inputs to dear imgui, and hide them from your application based on those two flags.
 		glfwPollEvents();
 		if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0)
 		{
 			ImGui_ImplGlfw_Sleep(10);
+			last = glfwGetTime();
 			continue;
 		}
 
-		// Start the Dear ImGui frame
+		double now = glfwGetTime();
+		processInput(window, (float)(now - last));
+		last = now;
+
+		// 【新增】第一幀、或視窗大小改變時，重建所有螢幕大小的 FBO（resize）
+		int w, h;
+		glfwGetFramebufferSize(window, &w, &h);
+		if (w > 0 && h > 0 && (w != fbW || h != fbH))
+		{
+			rendererResize(w, h);
+			fbW = w; fbH = h;
+		}
+
 		ImGui_ImplOpenGL3_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 		ImGui::NewFrame();
 		on_gui();
-		// Rendering
-		on_display();
+
+		// 【新增】相機矩陣 → 整個 deferred 流程
+		glm::mat4 V = glm::lookAt(eye, center, up);
+		glm::mat4 P = glm::perspective(glm::radians(60.0f), (float)w / std::max(h, 1), 0.1f, 100.0f);
+		glViewport(0, 0, w, h);
+		renderFrame(V, P, eye);
+
 		ImGui::Render();
-		int display_w, display_h;
-		glfwGetFramebufferSize(window, &display_w, &display_h);
-		glViewport(0, 0, display_w, display_h);
 		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 		glfwSwapBuffers(window);
 	}
 
-	// Cleanup
 	ImGui_ImplOpenGL3_Shutdown();
 	ImGui_ImplGlfw_Shutdown();
 	ImGui::DestroyContext();
-
 	glfwDestroyWindow(window);
 	glfwTerminate();
-
 	return 0;
 }
