@@ -24,6 +24,7 @@
 #include <cstdio>
 
 #include "Renderer.h"
+#include "DebugCapture.h"   // 開發用截圖（只有設定環境變數 GPA_CAPTURE 時才動作）
 
 // =====================================================================
 // 相機：狀態是 eye 與 look-at center（規格要能讓使用者設定這兩個值）
@@ -118,6 +119,20 @@ void on_gui()
 		ImGui::DragFloat3("Area position", &settings.areaPos.x, 0.01f);
 		ImGui::DragFloat3("Area rotation", &settings.areaRotDeg.x, 0.5f);
 	}
+
+	// B：陰影與體積光（光源位置在上面的 Lights 拖動，陰影會即時跟著重畫）
+	if (ImGui::CollapsingHeader("Shadows & volumetric light", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		ImGui::Checkbox("Directional light shadow", &settings.dirShadow);
+		ImGui::DragFloat3("Shadow look-at", &settings.lightTarget.x, 0.01f);
+		ImGui::Checkbox("Point light shadow", &settings.pointShadow);
+		ImGui::Checkbox("Volumetric light", &settings.volumetric);
+		ImGui::Checkbox("Follow Blinn-Phong light (x5, y2.5, z5)", &settings.volumetricFollowLight);
+		if (settings.volumetricFollowLight)
+			ImGui::Text("Volumetric light: (%.3f, %.3f, %.3f)", settings.volumetricLightPos.x, settings.volumetricLightPos.y, settings.volumetricLightPos.z);
+		else
+			ImGui::DragFloat3("Volumetric light", &settings.volumetricLightPos.x, 0.05f);
+	}
 	ImGui::End();
 }
 
@@ -168,6 +183,7 @@ int main(int, char**)
 
 	// 【新增】載入 shader 與場景（FBO 在 loop 第一幀依視窗大小建立）
 	rendererInit();
+	debugcap::applyOptions(eye, center);   // 開發用（環境變數 GPA_OPTS）
 
 	double last = glfwGetTime();
 	int fbW = 0, fbH = 0;   // 目前 FBO 的大小
@@ -204,6 +220,7 @@ int main(int, char**)
 		glm::mat4 P = glm::perspective(glm::radians(60.0f), (float)w / std::max(h, 1), 0.1f, 100.0f);
 		glViewport(0, 0, w, h);
 		renderFrame(V, P, eye);
+		debugcap::afterRender(window, w, h);   // 開發用截圖（不含 ImGui）
 
 		ImGui::Render();
 		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());

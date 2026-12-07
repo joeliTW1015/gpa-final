@@ -2,16 +2,17 @@
 // Indoor 的繪製流程（deferred shading + 後處理）
 //
 // 每幀依序執行（括號內是輸出的貼圖）：
+//   0. Shadow pass（B）：方向光 shadow map、點光源 depth cubemap（Shadow.*）
 //   1. Geometry pass   ：場景 → 5 張 G-buffer（位置、法線、ambient、diffuse、specular）+ depth
 //   2. SSAO pass       ：G-buffer → 遮蔽量 A（再 4x4 blur）
 //   3. Lighting pass   ：G-buffer + A → HDR 顏色（Blinn-Phong 主光源、點光源、LTC 面光源、cel shading）
 //   4. Emissive pass   ：發光球與面光源矩形直接畫進 HDR（和 G-buffer 共用 depth）
-//      （B 的 Volumetric light 接在這裡：結果加到 HDR 上）
+//      Volumetric（B）：光散射後製加到 HDR 上（Volumetric.*）
 //   5. SSR pass        ：地板 pixel 在螢幕空間找反射 → HDR
 //   6. Bloom           ：HDR 亮部擷取 + 多次 Gaussian blur
 //   7. Composite pass  ：HDR + bloom + Sobel 描邊（NPR）→ LDR
 //   8. FXAA pass       ：LDR → 螢幕
-// B 的陰影：lighting.fs.glsl 的 shadowFactor() / pointShadowFactor() 是接口
+// B 的陰影：lighting.fs.glsl 的 shadowFactor() / pointShadowFactor() 讀 Shadow.* 的貼圖（unit 8、9）
 // =====================================================================
 #pragma once
 #include <glm/glm.hpp>
@@ -38,6 +39,14 @@ struct Settings
 	glm::vec2 areaSize{ 1.0f, 0.6f };            // 寬、高（公尺）
 	glm::vec3 areaColor{ 0.8f, 0.6f, 0.0f };
 	float areaIntensity = 1.5f;
+
+	// ---- B：陰影與體積光 ----
+	bool dirShadow = true;                                     // 方向光 shadow map（eye = lightPos）
+	bool pointShadow = true;                                   // 點光源 cubemap shadow（位置 = pointLightPos）
+	bool volumetric = true;
+	glm::vec3 lightTarget{ 0.542f, -0.141f, -0.422f };         // 規格：方向光陰影的 look-at
+	bool volumetricFollowLight = true;                         // 規格：體積光光源 = 主光源的 x、z × 5，y × 2.5
+	glm::vec3 volumetricLightPos{ -14.225f, 5.07f, -6.465f };  // 規格（跟隨主光源時每幀重算）
 };
 
 extern Settings settings;

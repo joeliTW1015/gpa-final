@@ -1,6 +1,8 @@
 ﻿#include "Renderer.h"
 #include "Scene.h"
 #include "Shader.h"
+#include "Shadow.h"       // B
+#include "Volumetric.h"   // B
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -130,6 +132,10 @@ void rendererInit()
 
 	ltc1Tex = loadLtcTable("assets/ltc/ltc_1.dds");
 	ltc2Tex = loadLtcTable("assets/ltc/ltc_2.dds");
+
+	// B：陰影（固定 1024²）與體積光（螢幕大小的 buffer 在 rendererResize 建）
+	shadow::init();
+	volumetric::init();
 }
 
 // =====================================================================
@@ -211,6 +217,7 @@ void rendererResize(int w, int h)
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ldrTex, 0);
 	checkFbo("ldr");
 
+	volumetric::resize(w, h);   // B
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -312,6 +319,16 @@ static void lightingPass(const glm::vec3& eye)
 
 	GLuint tex[] = { gPosition, gNormal, gAmbient, gDiffuse, gSpecular, ssaoBlurTex, ltc1Tex, ltc2Tex };
 	for (int i = 0; i < 8; i++) { glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_2D, tex[i]); }
+
+	// B 的陰影：方向光 shadow map 在 unit 8、點光源 cubemap 在 unit 9
+	glUniformMatrix4fv(loc(lightingProg, "uLightSpace"), 1, GL_FALSE, glm::value_ptr(shadow::lightSpaceMatrix()));
+	glm::vec3 shadowDir = glm::normalize(settings.lightPos - settings.lightTarget);
+	glUniform3fv(loc(lightingProg, "uShadowDir"), 1, glm::value_ptr(shadowDir));
+	glUniform1i(loc(lightingProg, "uDirShadowOn"), settings.dirShadow);
+	glUniform1i(loc(lightingProg, "uPointShadowOn"), settings.pointShadow);
+	glUniform1f(loc(lightingProg, "uPointFar"), shadow::POINT_FAR);
+	glActiveTexture(GL_TEXTURE8); glBindTexture(GL_TEXTURE_2D, shadow::directionalMap());
+	glActiveTexture(GL_TEXTURE9); glBindTexture(GL_TEXTURE_CUBE_MAP, shadow::pointCubemap());
 	drawScreen();
 }
 
@@ -382,6 +399,10 @@ void renderFrame(const glm::mat4& V, const glm::mat4& P, const glm::vec3& eye)
 {
 	if (width < 1 || height < 1) return;
 
+	// B：陰影（光源隨時可能被拖動，每幀重畫；之後 geometryPass 會重設 FBO 與 viewport）
+	if (settings.dirShadow) shadow::renderDirectional(settings.lightPos, settings.lightTarget);
+	if (settings.pointShadow) shadow::renderPoint(settings.pointLightPos);
+
 	geometryPass(V, P);
 
 	// G-buffer 顯示模式：直接把選到的那張畫到螢幕，後面的 pass 都跳過
@@ -401,7 +422,11 @@ void renderFrame(const glm::mat4& V, const glm::mat4& P, const glm::vec3& eye)
 	if (settings.ssao) ssaoPass(V, P);
 	lightingPass(eye);
 	emissivePass(V, P);
-	// （B）Volumetric light：在這裡讀 hdrTex，把光束加到 HDR 上
+	// （B）Volumetric light：光束加到 HDR 上（在 SSR、bloom 之前）
+	if (settings.volumetricFollowLight)
+		settings.volumetricLightPos = settings.lightPos * glm::vec3(5.0f, 2.5f, 5.0f);   // 規格的換算
+	if (settings.volumetric)
+		volumetric::render(gPosition, hdrFbo, V, P, settings.volumetricLightPos, width, height);
 
 	GLuint sceneTex = hdrTex;   // 目前最新的 HDR 結果在哪張貼圖
 	if (settings.ssr) { ssrPass(V, P); sceneTex = ssrTex; }

@@ -1,8 +1,8 @@
 #version 460 core
 // Lighting pass：每個 pixel 從 G-buffer 讀出位置、法線、材質，算一次所有光源 → HDR
 //   I = A * ambient * Ia                              （A 來自 SSAO）
-//     + S * Blinn-Phong(主光源)                        （S 來自 B 的方向光陰影）
-//     + 衰減 * S_point * Blinn-Phong(Bloom 點光源)      （S_point 來自 B 的點光源陰影）
+//     + S * Blinn-Phong(主光源)                        （S：B 的方向光陰影 shadowFactor()）
+//     + 衰減 * S_point * Blinn-Phong(Bloom 點光源)      （S_point：B 的點光源陰影 pointShadowFactor()）
 //     + LTC 面光源
 in vec2 vUV;
 out vec4 fragColor;
@@ -36,9 +36,63 @@ const float ATT_CONSTANT = 1.0, ATT_LINEAR = 0.7, ATT_QUADRATIC = 0.14;
 const vec3 POINT_ID = vec3(1.0);
 const vec3 POINT_IS = vec3(0.5);
 
-// ---- B 的陰影接口：回傳 0（全在陰影裡）~ 1（完全照到）----
-float shadowFactor(vec3 worldPos) { return 1.0; }        // 方向光 shadow map
-float pointShadowFactor(vec3 worldPos) { return 1.0; }   // 點光源 cubemap shadow
+// ===================== B 的陰影：回傳 0（全在陰影裡）~ 1（完全照到）=====================
+layout(binding = 8) uniform sampler2DShadow uShadowMap;    // 方向光 shadow map（compare mode：硬體 2x2 PCF）
+layout(binding = 9) uniform samplerCube uPointShadowMap;   // 點光源 depth cubemap，存 到光源的距離 / far
+uniform mat4 uLightSpace;     // 方向光的 ortho * lookAt
+uniform vec3 uShadowDir;      // shadow map 的光線方向（指向光源）= normalize(eye - look-at)
+uniform bool uDirShadowOn;
+uniform bool uPointShadowOn;
+uniform float uPointFar;      // 規格：10
+
+// 方向光：轉到光源空間比深度
+//   - 背對 shadow map 光線的面（例如右邊的牆、天花板）：shadow map 存的是它自己背面的深度，比了只會出現條紋；
+//     A 的打光用「到光源位置的方向」，這些面仍會被照到 → 不做陰影測試，維持 A 的打光
+//   - 去 shadow acne：表面和光線越接近平行，一個 shadow texel 範圍內的深度變化越大
+//     → bias 依斜率放大：texel 寬 × (1 + 2 tanθ)（slope-scaled bias；2 倍涵蓋 PCF 的取樣範圍），再沿法線推出半個 texel
+//   - 3x3 PCF（每次取樣本身是硬體 2x2 PCF）→ 影子邊緣柔和
+const float SHADOW_TEXEL = 10.0 / 1024.0;   // 正交投影 [-5, 5] / 1024：一個 texel ≈ 1 cm
+const float SHADOW_DEPTH_RANGE = 9.9;       // far 10 - near 0.1
+float shadowFactor(vec3 worldPos, vec3 N, vec3 L) {
+	if (!uDirShadowOn) return 1.0;
+	float c = dot(N, uShadowDir);
+	if (c <= 0.0) return 1.0;
+	c = max(c, 0.1);
+	float tanTheta = min(sqrt(1.0 - c * c) / c, 5.0);
+	vec3 p = worldPos + N * SHADOW_TEXEL * 0.5;
+	vec4 lp = uLightSpace * vec4(p, 1.0);
+	vec3 sc = lp.xyz / lp.w * 0.5 + 0.5;
+	if (sc.z > 1.0) return 1.0;   // 超過 far：沒有資料，當作照得到
+	float bias = SHADOW_TEXEL * (1.0 + 2.0 * tanTheta) / SHADOW_DEPTH_RANGE;
+	vec2 texel = 1.0 / vec2(textureSize(uShadowMap, 0));
+	float lit = 0.0;
+	for (int y = -1; y <= 1; y++)
+		for (int x = -1; x <= 1; x++)
+			lit += texture(uShadowMap, vec3(sc.xy + vec2(x, y) * texel, sc.z - bias));
+	return lit / 9.0;
+}
+
+// 點光源：用「光源 → pixel」的方向查 cubemap 存的最近距離，比 pixel 自己的距離近 → 被擋住
+// PCF：在方向附近取 20 個樣本（LearnOpenGL Point Shadows 的取樣方向），離光源越遠取樣範圍越大
+const vec3 POINT_PCF[20] = vec3[](
+	vec3(1, 1, 1), vec3(1, -1, 1), vec3(-1, -1, 1), vec3(-1, 1, 1),
+	vec3(1, 1, -1), vec3(1, -1, -1), vec3(-1, -1, -1), vec3(-1, 1, -1),
+	vec3(1, 1, 0), vec3(1, -1, 0), vec3(-1, -1, 0), vec3(-1, 1, 0),
+	vec3(1, 0, 1), vec3(-1, 0, 1), vec3(1, 0, -1), vec3(-1, 0, -1),
+	vec3(0, 1, 1), vec3(0, -1, 1), vec3(0, -1, -1), vec3(0, 1, -1));
+
+float pointShadowFactor(vec3 worldPos, vec3 N) {
+	if (!uPointShadowOn) return 1.0;
+	vec3 toFrag = worldPos + N * 0.01 - uPointLightPos;   // 沿法線推出 1 cm 去掉 acne
+	float current = length(toFrag);
+	float radius = 0.005 + 0.02 * current / uPointFar;
+	float lit = 0.0;
+	for (int i = 0; i < 20; i++) {
+		float closest = texture(uPointShadowMap, toFrag + POINT_PCF[i] * radius).r * uPointFar;
+		lit += (current - 0.015 <= closest) ? 1.0 : 0.0;
+	}
+	return lit / 20.0;
+}
 
 // Cel shading（規格 step = 3）：N·L 量化成 0、0.5、1 三階
 float celStep(float x) { return min(floor(x * 3.0) / 2.0, 1.0); }
@@ -135,13 +189,13 @@ void main()
 
 	// 主光源（規格只給位置 → L 從表面指向光源）
 	vec3 L = normalize(uLightPos - P);
-	color += shadowFactor(P) * blinnPhong(N, V, L, kd, ks, ns, Id, Is);
+	color += shadowFactor(P, N, L) * blinnPhong(N, V, L, kd, ks, ns, Id, Is);
 
 	// Bloom 點光源：亮度隨距離 d 衰減
 	vec3 Lp = uPointLightPos - P;
 	float d = length(Lp);
 	float att = 1.0 / (ATT_CONSTANT + ATT_LINEAR * d + ATT_QUADRATIC * d * d);
-	color += att * pointShadowFactor(P) * blinnPhong(N, V, Lp / d, kd, ks, ns, POINT_ID, POINT_IS);
+	color += att * pointShadowFactor(P, N) * blinnPhong(N, V, Lp / d, kd, ks, ns, POINT_ID, POINT_IS);
 
 	if (uAreaOn) color += areaLight(N, V, P, kd, ks, ns);
 
