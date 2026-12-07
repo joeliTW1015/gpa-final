@@ -1,5 +1,7 @@
 # GPA 2026 Fall — Final Project
 
+> **B、C 部分（`BC` 分支）**：怎麼建置和執行、做了哪些項目、改到 A 的哪些地方，請看 [BC_GUIDE.md](BC_GUIDE.md)。
+
 - `Indoor/`：室內場景
 - `Outdoor/`：室外場景
 
